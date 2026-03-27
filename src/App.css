@@ -13,3 +13,13 @@ body,
   height: 100%;
   overflow: hidden;
 }
+
+.board {
+  width: 100vw;
+  height: 100vh;
+  background: #f5f0eb;
+  position: fixed;
+  inset: 0;
+  cursor: crosshair;
+  touch-action: none;
+}

@@ -1,235 +1,277 @@
-import {useEffect, useRef} from "react";
-import Matter from "matter-js";
+import {useState, useEffect, useRef, useCallback} from "react";
 import "./App.css";
 
-const {Engine, Render, Runner, World, Bodies, Body, Events} = Matter;
+// ─── Constants ───────────────────────────────────────────────────────────────
+const PUCK_R = 22;
+const FRICTION = 0.991; // velocity multiplier per frame (air hockey glide)
+const HISTORY = 6; // frames of drag history for throw velocity
 
 const RED = "#CC0000";
 const GREEN = "#00CC00";
-const BOARD = "#f5f0eb";
-const WALL = "#c8b89a";
-const PUCK_R = 22;
 
-// How many recent pointer samples to average for throw velocity
-const HISTORY_LEN = 5;
+// ─── Collision utilities (ported directly from your detectCollision.js) ──────
 
+function topWallCollision(ball) {
+  return ball.position[0] - ball.size < 0;
+}
+function bottomWallCollision(ball) {
+  return ball.position[0] + ball.size > window.innerHeight;
+}
+function leftWallCollision(ball) {
+  return ball.position[1] - ball.size < 0;
+}
+function rightWallCollision(ball) {
+  return ball.position[1] + ball.size > window.innerWidth;
+}
+
+function ballCollision(a, b) {
+  if (a === b) return false;
+  const dy = b.position[0] - a.position[0];
+  const dx = b.position[1] - a.position[1];
+  const dist = Math.sqrt(dx * dx + dy * dy);
+  return dist < a.size + b.size;
+}
+
+function evaluateCollision(a, b) {
+  const dy = b.position[0] - a.position[0];
+  const dx = b.position[1] - a.position[1];
+  const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+  const direction = [dy / dist, dx / dist];
+  const speed =
+    (a.velocity[0] - b.velocity[0]) * direction[0] +
+    (a.velocity[1] - b.velocity[1]) * direction[1];
+  return {direction, speed};
+}
+
+// ─── Initial puck state ───────────────────────────────────────────────────────
+function makePuck(y, x, color) {
+  return {
+    position: [y, x], // [top, left] — matches your redux ball shape
+    velocity: [0, 0],
+    size: PUCK_R,
+    color,
+  };
+}
+
+function initialPucks() {
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+  return [
+    makePuck(H * 0.22, W * 0.25, RED),
+    makePuck(H * 0.3, W * 0.42, RED),
+    makePuck(H * 0.18, W * 0.6, RED),
+    makePuck(H * 0.28, W * 0.75, RED),
+    makePuck(H * 0.2, W * 0.88, RED),
+    makePuck(H * 0.78, W * 0.25, GREEN),
+    makePuck(H * 0.7, W * 0.42, GREEN),
+    makePuck(H * 0.82, W * 0.6, GREEN),
+    makePuck(H * 0.72, W * 0.75, GREEN),
+    makePuck(H * 0.8, W * 0.88, GREEN),
+  ];
+}
+
+// ─── App ─────────────────────────────────────────────────────────────────────
 export default function App() {
-  const mountRef = useRef(null);
+  const [pucks, setPucks] = useState(initialPucks);
+
+  // Drag state lives in a ref — we don't want it to trigger re-renders
+  // shape: { index, history: [{y, x, t}] }
+  const dragRef = useRef(null);
+
+  // ── Physics loop ────────────────────────────────────────────────────────────
+  const step = useCallback(() => {
+    setPucks(prev => {
+      // Deep-clone so we can mutate freely this frame
+      let next = prev.map(p => ({
+        ...p,
+        position: [...p.position],
+        velocity: [...p.velocity],
+      }));
+
+      const isColliding = next.map(() => false);
+      const dragging = dragRef.current;
+
+      next.forEach((ball, i) => {
+        // Dragged puck: physics frozen, handled by pointer events
+        if (dragging && dragging.index === i) return;
+
+        // ── Wall collisions ──
+        if (topWallCollision(ball)) {
+          ball.velocity[0] = Math.abs(ball.velocity[0]);
+          ball.position[0] = ball.size; // push back inside
+        }
+        if (bottomWallCollision(ball)) {
+          ball.velocity[0] = -Math.abs(ball.velocity[0]);
+          ball.position[0] = window.innerHeight - ball.size;
+        }
+        if (leftWallCollision(ball)) {
+          ball.velocity[1] = Math.abs(ball.velocity[1]);
+          ball.position[1] = ball.size;
+        }
+        if (rightWallCollision(ball)) {
+          ball.velocity[1] = -Math.abs(ball.velocity[1]);
+          ball.position[1] = window.innerWidth - ball.size;
+        }
+
+        // ── Ball-ball collisions ──
+        const j = next.findIndex(
+          (other, idx) => idx !== i && ballCollision(ball, other),
+        );
+        if (j > -1) {
+          const other = next[j];
+          const eval_ = evaluateCollision(ball, other);
+          const impulse = (2 * eval_.speed) / (ball.size + other.size);
+          if (eval_.speed >= 0 && !isColliding[i]) {
+            ball.velocity[0] -= eval_.direction[0] * impulse * other.size;
+            ball.velocity[1] -= eval_.direction[1] * impulse * other.size;
+          }
+          if (eval_.speed >= 0 && !isColliding[j]) {
+            other.velocity[0] += eval_.direction[0] * impulse * ball.size;
+            other.velocity[1] += eval_.direction[1] * impulse * ball.size;
+          }
+          isColliding[i] = true;
+          isColliding[j] = true;
+        }
+
+        // ── Friction + advance ──
+        ball.velocity[0] *= FRICTION;
+        ball.velocity[1] *= FRICTION;
+        ball.position[0] += ball.velocity[0];
+        ball.position[1] += ball.velocity[1];
+      });
+
+      return next;
+    });
+  }, []); // no deps — reads pucks via setPucks(prev => ...)
 
   useEffect(() => {
-    const W = window.innerWidth;
-    const H = window.innerHeight;
-    const T = 40;
+    const id = setInterval(step, 10);
+    return () => clearInterval(id);
+  }, [step]);
 
-    /* ── Engine ── */
-    const engine = Engine.create({gravity: {x: 0, y: 0}});
-    const world = engine.world;
+  // ── Pointer: find puck under cursor ─────────────────────────────────────────
+  function puckAt(clientY, clientX) {
+    // pucks state may be stale here; we get fresh copy via ref trick below
+    return null; // placeholder — see onPointerDown
+  }
 
-    /* ── Renderer ── */
-    const render = Render.create({
-      element: mountRef.current,
-      engine,
-      options: {
-        width: W,
-        height: H,
-        wireframes: false,
-        background: BOARD,
-        pixelRatio: 1,
-      },
-    });
-    Render.run(render);
-    const runner = Runner.create();
-    Runner.run(runner, engine);
+  // We need a ref to current pucks for hit-testing in event handlers
+  const pucksRef = useRef(pucks);
+  useEffect(() => {
+    pucksRef.current = pucks;
+  }, [pucks]);
 
-    /* ── Walls ── */
-    const wallStyle = {
-      isStatic: true,
-      friction: 0,
-      restitution: 1,
-      render: {fillStyle: WALL},
-    };
-    World.add(world, [
-      Bodies.rectangle(W / 2, -T / 2, W + T * 2, T, wallStyle),
-      Bodies.rectangle(W / 2, H + T / 2, W + T * 2, T, wallStyle),
-      Bodies.rectangle(-T / 2, H / 2, T, H + T * 2, wallStyle),
-      Bodies.rectangle(W + T / 2, H / 2, T, H + T * 2, wallStyle),
-    ]);
-
-    /* ── Pucks ── */
-    const makePuck = (x, y, color) =>
-      Bodies.circle(x, y, PUCK_R, {
-        restitution: 0.95,
-        friction: 0,
-        frictionAir: 0.013,
-        frictionStatic: 0,
-        render: {fillStyle: color},
-        label: "puck",
-      });
-
-    const pucks = [
-      makePuck(W * 0.2, H * 0.22, RED),
-      makePuck(W * 0.38, H * 0.3, RED),
-      makePuck(W * 0.55, H * 0.18, RED),
-      makePuck(W * 0.7, H * 0.28, RED),
-      makePuck(W * 0.85, H * 0.2, RED),
-      makePuck(W * 0.2, H * 0.78, GREEN),
-      makePuck(W * 0.38, H * 0.7, GREEN),
-      makePuck(W * 0.55, H * 0.82, GREEN),
-      makePuck(W * 0.7, H * 0.72, GREEN),
-      makePuck(W * 0.85, H * 0.8, GREEN),
-    ];
-    World.add(world, pucks);
-
-    /* ── Drag state (one slot per pointer/touch) ── */
-    // Map from pointerId (or 'mouse') → { puck, history: [{x,y,t}] }
-    const drags = new Map();
-
-    function findPuck(x, y) {
-      const HIT = PUCK_R * 2;
-      let best = null,
-        bestD = Infinity;
-      for (const p of pucks) {
-        const dx = p.position.x - x;
-        const dy = p.position.y - y;
-        const d = Math.sqrt(dx * dx + dy * dy);
-        if (d < HIT && d < bestD) {
-          bestD = d;
-          best = p;
-        }
-      }
-      return best;
-    }
-
-    function startDrag(id, x, y) {
-      const puck = findPuck(x, y);
-      if (!puck) return;
-      // Freeze physics on this puck while dragging
-      Body.setStatic(puck, true);
-      drags.set(id, {
-        puck,
-        history: [{x, y, t: performance.now()}],
-      });
-    }
-
-    function moveDrag(id, x, y) {
-      const drag = drags.get(id);
-      if (!drag) return;
-      // Move puck exactly to finger
-      Body.setPosition(drag.puck, {x, y});
-      // Record history, keep only last N samples
-      drag.history.push({x, y, t: performance.now()});
-      if (drag.history.length > HISTORY_LEN) drag.history.shift();
-    }
-
-    function endDrag(id) {
-      const drag = drags.get(id);
-      if (!drag) return;
-      drags.delete(id);
-
-      const {puck, history} = drag;
-
-      // Re-enable physics
-      Body.setStatic(puck, false);
-
-      // Compute throw velocity from recent history
-      if (history.length >= 2) {
-        const newest = history[history.length - 1];
-        const oldest = history[0];
-        const dt = (newest.t - oldest.t) / 1000; // seconds
-        if (dt > 0) {
-          const vx = (newest.x - oldest.x) / dt;
-          const vy = (newest.y - oldest.y) / dt;
-          // Scale down to Matter units (pixels/tick at 60fps ≈ px/s / 60)
-          Body.setVelocity(puck, {x: vx / 60, y: vy / 60});
-        } else {
-          Body.setVelocity(puck, {x: 0, y: 0});
-        }
-      } else {
-        Body.setVelocity(puck, {x: 0, y: 0});
-      }
-    }
-
-    /* ── Mouse events ── */
-    const canvas = render.canvas;
-
-    function onMouseDown(e) {
-      startDrag("mouse", e.clientX, e.clientY);
-    }
-    function onMouseMove(e) {
-      moveDrag("mouse", e.clientX, e.clientY);
-    }
-    function onMouseUp() {
-      endDrag("mouse");
-    }
-
-    /* ── Touch events (multi-touch: each finger is independent) ── */
-    function onTouchStart(e) {
-      for (const t of e.changedTouches) {
-        startDrag(t.identifier, t.clientX, t.clientY);
-      }
-    }
-    function onTouchMove(e) {
-      for (const t of e.changedTouches) {
-        moveDrag(t.identifier, t.clientX, t.clientY);
-      }
-    }
-    function onTouchEnd(e) {
-      for (const t of e.changedTouches) {
-        endDrag(t.identifier);
-      }
-    }
-
-    canvas.addEventListener("mousedown", onMouseDown);
-    canvas.addEventListener("mousemove", onMouseMove);
-    canvas.addEventListener("mouseup", onMouseUp);
-    canvas.addEventListener("mouseleave", onMouseUp);
-    canvas.addEventListener("touchstart", onTouchStart, {passive: true});
-    canvas.addEventListener("touchmove", onTouchMove, {passive: true});
-    canvas.addEventListener("touchend", onTouchEnd);
-    canvas.addEventListener("touchcancel", onTouchEnd);
-
-    /* ── Safety net ── */
-    Events.on(engine, "afterUpdate", () => {
-      for (const p of pucks) {
-        if (p.isStatic) continue; // being dragged
-        const {x, y} = p.position;
-        if (x < -200 || x > W + 200 || y < -200 || y > H + 200) {
-          Body.setPosition(p, {x: W / 2, y: H / 2});
-          Body.setVelocity(p, {x: 0, y: 0});
-        }
+  const onPointerDown = useCallback(e => {
+    const x = e.clientX,
+      y = e.clientY;
+    const current = pucksRef.current;
+    let best = -1,
+      bestD = Infinity;
+    current.forEach((p, i) => {
+      const dy = p.position[0] - y;
+      const dx = p.position[1] - x;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < p.size * 2.5 && d < bestD) {
+        bestD = d;
+        best = i;
       }
     });
-
-    /* ── Resize ── */
-    function onResize() {
-      render.canvas.width = window.innerWidth;
-      render.canvas.height = window.innerHeight;
-      render.options.width = window.innerWidth;
-      render.options.height = window.innerHeight;
-    }
-    window.addEventListener("resize", onResize);
-
-    return () => {
-      window.removeEventListener("resize", onResize);
-      canvas.removeEventListener("mousedown", onMouseDown);
-      canvas.removeEventListener("mousemove", onMouseMove);
-      canvas.removeEventListener("mouseup", onMouseUp);
-      canvas.removeEventListener("mouseleave", onMouseUp);
-      canvas.removeEventListener("touchstart", onTouchStart);
-      canvas.removeEventListener("touchmove", onTouchMove);
-      canvas.removeEventListener("touchend", onTouchEnd);
-      canvas.removeEventListener("touchcancel", onTouchEnd);
-      Render.stop(render);
-      Runner.stop(runner);
-      Engine.clear(engine);
-      render.canvas.remove();
-    };
+    if (best === -1) return;
+    dragRef.current = {index: best, history: [{y, x, t: performance.now()}]};
+    // Freeze puck velocity
+    setPucks(prev =>
+      prev.map((p, i) => (i === best ? {...p, velocity: [0, 0]} : p)),
+    );
+    e.preventDefault();
   }, []);
+
+  const onPointerMove = useCallback(e => {
+    if (!dragRef.current) return;
+    const x = e.clientX,
+      y = e.clientY;
+    const {index, history} = dragRef.current;
+    history.push({y, x, t: performance.now()});
+    if (history.length > HISTORY) history.shift();
+    // Move puck to pointer
+    setPucks(prev =>
+      prev.map((p, i) => (i === index ? {...p, position: [y, x]} : p)),
+    );
+    e.preventDefault();
+  }, []);
+
+  const onPointerUp = useCallback(e => {
+    if (!dragRef.current) return;
+    const {index, history} = dragRef.current;
+    dragRef.current = null;
+    // Compute throw velocity from drag history
+    if (history.length >= 2) {
+      const newest = history[history.length - 1];
+      const oldest = history[0];
+      const dt = (newest.t - oldest.t) / 1000;
+      if (dt > 0) {
+        const vy = (newest.y - oldest.y) / dt / 60;
+        const vx = (newest.x - oldest.x) / dt / 60;
+        setPucks(prev =>
+          prev.map((p, i) => (i === index ? {...p, velocity: [vy, vx]} : p)),
+        );
+        return;
+      }
+    }
+    setPucks(prev =>
+      prev.map((p, i) => (i === index ? {...p, velocity: [0, 0]} : p)),
+    );
+  }, []);
+
+  // Touch shim
+  const onTouchStart = useCallback(
+    e => {
+      onPointerDown({
+        clientX: e.touches[0].clientX,
+        clientY: e.touches[0].clientY,
+        preventDefault: () => e.preventDefault(),
+      });
+    },
+    [onPointerDown],
+  );
+  const onTouchMove = useCallback(
+    e => {
+      onPointerMove({
+        clientX: e.touches[0].clientX,
+        clientY: e.touches[0].clientY,
+        preventDefault: () => e.preventDefault(),
+      });
+    },
+    [onPointerMove],
+  );
+  const onTouchEnd = useCallback(
+    e => {
+      onPointerUp({});
+    },
+    [onPointerUp],
+  );
 
   return (
     <div
-      ref={mountRef}
-      style={{position: "fixed", inset: 0, overflow: "hidden"}}
-    />
+      className="board"
+      onMouseDown={onPointerDown}
+      onMouseMove={onPointerMove}
+      onMouseUp={onPointerUp}
+      onMouseLeave={onPointerUp}
+      onTouchStart={onTouchStart}
+      onTouchMove={onTouchMove}
+      onTouchEnd={onTouchEnd}
+    >
+      <svg width="100%" height="100%">
+        {pucks.map((p, i) => (
+          <circle
+            key={i}
+            cx={p.position[1]}
+            cy={p.position[0]}
+            r={p.size}
+            fill={p.color}
+          />
+        ))}
+      </svg>
+    </div>
   );
 }
